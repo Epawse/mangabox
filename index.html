@@ -170,12 +170,15 @@
 								<span class="fa-solid fa-chevron-right"></span>
 							</div>
 						</div>
-						<div id="bookDetailsContainerThumbnailWrapper" class="book-details-thumbnail-wrapper" data-i18n-title="bookdetails.openbook" onclick="navigateToReadBook(mb.currentBook, mb.seriesData.metadata.readingDirection)">
+						<div id="bookDetailsContainerThumbnailWrapper" class="book-details-thumbnail-wrapper" data-i18n-title="bookdetails.openbook" onclick="openCurrentBookFromDetails()">
 							<img id="bookDetailCover" class="book-thumbnail hidden" src="transparent.png">
 						</div>
 					</div>
 					<div>
 						<div id="bookDetailsTitle" class="book-details-title"></div>
+						<div class="book-details-direction-row">
+							<button id="bookDetailsDirectionButton" class="book-details-direction-button press-button" type="button"></button>
+						</div>
 						<div class="ul-container">
 							<ul id="bookDetailsSummary">
 							</ul>
@@ -907,6 +910,7 @@
 					seriesData: null,
 					prevBook: null,
 					nextBook: null,
+					seriesDirectionOverrides: JSON.parse(localStorage.getItem('mb00SeriesDirectionOverrides') ?? '{}'),
 
 					// Screen aspect ratio functions
 					screenAR: getScreenAR(),
@@ -1278,7 +1282,11 @@
 
 		//MB API Call Function 
 
-		async function callAPI(cacheKey, API_url, method = 'GET', body = null, returnval = true, obfetch = false) {
+		function delay(ms) {
+			return new Promise(resolve => setTimeout(resolve, ms));
+		}
+
+		async function callAPI(cacheKey, API_url, method = 'GET', body = null, returnval = true, obfetch = false, retryCount = 0) {
 			const db = await openIndexedDB();
 
 			if (offlineSession) {
@@ -1333,9 +1341,20 @@
 				console.error(`Fetch error for ${API_url}:`, error);
 				setNetworkStatus('offline');
 
-				return (callAPI(cacheKey, API_url, method, body, returnval));
+				if (cacheKey != null) {
+					const cached = await getCachedData(db, cacheKey);
+					if (cached) {
+						console.warn(`Fetch failed, using cached data for ${API_url}`);
+						return cached;
+					}
+				}
 
-				throw error;
+				if (method === 'GET' && retryCount < 1) {
+					await delay(250);
+					return callAPI(cacheKey, API_url, method, body, returnval, obfetch, retryCount + 1);
+				}
+
+				return null;
 			}
 		}
 		/*
@@ -3697,8 +3716,9 @@
 			const seriesItem = addItem('div', {
 				className: 'series-item'
 			});
+			const effectiveDirection = getEffectiveReadingDirection(serie);
 			const LNG = serie.metadata?.language ? ((serie.metadata.language != 'en') ? `<span style="background-image:url('flags/${serie.metadata.language}.svg')" class="fa-solid fa-square-full glyph-dark glyph-flag"></span>` : '') : '';
-			const LTR = serie.metadata?.readingDirection ? LTRvals[serie.metadata.readingDirection] : '';
+			const LTR = effectiveDirection ? LTRvals[effectiveDirection] : '';
 			const spacer = ((LNG != '') && (LTR != '')) ? '&nbsp;' : '';
 
 			const seriesTitle = addItem('div', {
@@ -3879,7 +3899,7 @@
 
 			item.mbSeriesRead = (unreadCount == 0);
 
-			item.mbSeriesDirection = serie.metadata.readingDirection;
+			item.mbSeriesDirection = effectiveDirection;
 			item.mbSeriesLanguage = serie.metadata.language;
 
 			seriesItem.append(
@@ -4814,6 +4834,74 @@
 			*/
 		}
 
+		function getSeriesDirectionOverride(seriesId) {
+			return mb.seriesDirectionOverrides?.[seriesId] ?? null;
+		}
+
+		function setSeriesDirectionOverride(seriesId, direction) {
+			mb.seriesDirectionOverrides ??= {};
+			if (direction == null) {
+				delete mb.seriesDirectionOverrides[seriesId];
+			} else {
+				mb.seriesDirectionOverrides[seriesId] = direction;
+			}
+			localStorage.setItem('mb00SeriesDirectionOverrides', JSON.stringify(mb.seriesDirectionOverrides));
+		}
+
+		function getEffectiveReadingDirection(seriesOrId, fallbackDirection = 'RIGHT_TO_LEFT') {
+			const seriesId = typeof seriesOrId === 'object' ? seriesOrId?.id : seriesOrId;
+			const serverDirection = typeof seriesOrId === 'object'
+				? seriesOrId?.metadata?.readingDirection
+				: fallbackDirection;
+
+			return getSeriesDirectionOverride(seriesId) ?? serverDirection ?? fallbackDirection;
+		}
+
+		function directionButtonLabel(direction, overrideDirection = null) {
+			const labels = {
+				RIGHT_TO_LEFT: 'Reading: RTL',
+				LEFT_TO_RIGHT: 'Reading: LTR',
+				WEBTOON: 'Reading: Webtoon',
+			};
+
+			if (overrideDirection == null) {
+				return `${labels[direction] ?? 'Reading: RTL'} (Follow server)`;
+			}
+
+			return `${labels[overrideDirection] ?? 'Reading: RTL'} (Override)`;
+		}
+
+		function refreshBookDetailsDirectionButton() {
+			if (!mb.seriesData) return;
+
+			const overrideDirection = getSeriesDirectionOverride(mb.seriesData.id);
+			const effectiveDirection = getEffectiveReadingDirection(mb.seriesData);
+			bookDetailsDirectionButton.innerText = directionButtonLabel(effectiveDirection, overrideDirection);
+		}
+
+		function cycleBookDetailsReadingDirection() {
+			if (!mb.seriesData) return;
+
+			const serverDirection = mb.seriesData.metadata?.readingDirection ?? 'RIGHT_TO_LEFT';
+			const cycle = [null, 'RIGHT_TO_LEFT', 'LEFT_TO_RIGHT', 'WEBTOON'];
+			const currentOverride = getSeriesDirectionOverride(mb.seriesData.id);
+			const currentIndex = cycle.findIndex(value => value === currentOverride);
+			const nextOverride = cycle[(currentIndex + 1 + cycle.length) % cycle.length];
+
+			if (nextOverride === serverDirection) {
+				setSeriesDirectionOverride(mb.seriesData.id, null);
+			} else {
+				setSeriesDirectionOverride(mb.seriesData.id, nextOverride);
+			}
+
+			refreshBookDetailsDirectionButton();
+		}
+
+		function openCurrentBookFromDetails() {
+			if (!mb.currentBook || !mb.seriesData) return;
+			navigateToReadBook(mb.currentBook, getEffectiveReadingDirection(mb.seriesData));
+		}
+
 		function jumpBookDetailsPrev() {
 			if (mb.prevBook != null) {
 				showBookDetails(mb.prevBook);
@@ -4852,6 +4940,7 @@
 			mb.currentBook = book;
 			mb.prevBook = await callAPI(`c_books${book.id}prev`, `/api/v1/books/${book.id}/previous`) || null;
 			mb.nextBook = await callAPI(`c_books${book.id}next`, `/api/v1/books/${book.id}/next`) || null;
+			refreshBookDetailsDirectionButton();
 
 		}
 
@@ -5151,7 +5240,7 @@
 				if (offlineSession && !bookIsOffline) return;
 
 				const seriesData = useOfflineCopy ? offline.seriesMetadata : await callAPI(`c_seriesdata${book.seriesId}`, `/api/v1/series/${book.seriesId}`);
-				const readingDirection = seriesData.metadata.readingDirection;
+				const readingDirection = getEffectiveReadingDirection(seriesData);
 
 				if (target == booksGrid) {
 					rd.historyPath = window.location.hash.split('&book_id=')[0] + '&book_id=' + book.id;
@@ -5610,6 +5699,9 @@
 			titleBarColor: 'black',
 
 			scale: 1,
+			mouseMagnifierActive: false,
+			mouseMagnifierTimer: null,
+			mouseMagnifierScale: 2.2,
 			startDist: 0,
 			originX: 0,
 			originY: 0,
@@ -5668,6 +5760,8 @@
 			rd.touchLock = 0;
 			rd.offsetX = 0;
 			rd.offsetY = 0;
+			rd.mouseMagnifierActive = false;
+			clearTimeout(rd.mouseMagnifierTimer);
 
 			if (rd.webtoon) scaleWebtoon(0); else scaleReader(0);
 
@@ -5704,6 +5798,7 @@
 
 		// Reader cleanup functions to remove all dangling spreads and pages
 		function clearReader() {
+			clearmediaCacheRAM();
 
 			// Cleanup ForeEdge and drop shadows
 			['foreEdgeL', 'foreEdgeR', 'dropShadowL', 'dropShadowR'].forEach(key => {
@@ -6162,6 +6257,9 @@
 				AR: isBlank ? null : pageData.AR,
 			}
 
+			pageItem.uiPage.pageItem = pageItem;
+			pageItem.uiPage.addEventListener('load', onReaderPageLoaded);
+
 			if ((pageData != 'blank') && (pageData != 'hidden')) addLazyLoading(pageItem.uiThumb);
 			pageItem.uiContainer.append(pageItem.uiPage);
 
@@ -6201,6 +6299,44 @@
 				if (t < 1) requestAnimationFrame(frame);
 			}
 			requestAnimationFrame(frame);
+		}
+
+		function applyMouseMagnifier(clientX, clientY) {
+			const rectPage = touchPanel.getBoundingClientRect();
+			const localX = clientX - rectPage.left;
+			const localY = clientY - rectPage.top;
+			const scale = rd.mouseMagnifierScale;
+
+			const newOffsetX = Math.max(Math.min(0, localX - localX * scale), rectPage.width - rectPage.width * scale);
+			const newOffsetY = Math.max(Math.min(0, localY - localY * scale), rectPage.height - rectPage.height * scale);
+
+			rd.scale = scale;
+			rd.offsetX = newOffsetX;
+			rd.offsetY = newOffsetY;
+
+			readerContainer.style.transformOrigin = '0 0';
+			readerContainer.style.transform = `translate(${rd.offsetX}px, ${rd.offsetY}px) scale(${rd.scale})`;
+		}
+
+		function stopMouseMagnifier() {
+			clearTimeout(rd.mouseMagnifierTimer);
+			if (!rd.mouseMagnifierActive) return;
+
+			rd.mouseMagnifierActive = false;
+			rd.scale = 1;
+			rd.offsetX = 0;
+			rd.offsetY = 0;
+			readerContainer.style.transformOrigin = '50% 50%';
+			readerContainer.style.transform = 'scale(100%)';
+		}
+
+		function startMouseMagnifier(event) {
+			clearTimeout(rd.mouseMagnifierTimer);
+			rd.mouseMagnifierTimer = setTimeout(() => {
+				rd.mouseMagnifierActive = true;
+				rd.touchLock = false;
+				applyMouseMagnifier(event.clientX, event.clientY);
+			}, 250);
 		}
 
 
@@ -6714,6 +6850,93 @@
 			console.log(out);
 		}
 
+		function onReaderPageLoaded(event) {
+			const page = event.currentTarget;
+			const element = page.pageItem;
+			const spreadIndex = page.spreadIndex;
+			const isPreload = page.isPreload === true;
+
+			page.classList.add('loaded');
+			page.classList.remove('hidden');
+			page.classList.remove('loading');
+
+			if (!element) return;
+			if (isSectionHidden(readerContainer)) {
+				printStack('LX ');
+				return;
+			}
+
+			const index = rd.picLoadStack.indexOf(element);
+			printStack('L ' + index);
+			if (index !== -1) {
+				rd.picLoadStack.splice(index, 1);
+			}
+
+			if (!isPreload) {
+				preloadPages(spreadIndex, getSpreadPreloadCount(spreadIndex));
+			}
+		}
+
+		function unloadReaderPage(page) {
+			if (!page || !page.hasSrc) return;
+
+			page.uiPage.src = 'transparent.png';
+			page.uiPage.classList.remove('loaded', 'finished', 'loading');
+			page.uiPage.classList.add('hidden');
+			page.uiPage.spreadIndex = null;
+			page.uiPage.isPreload = false;
+			page.hasSrc = false;
+		}
+
+		function trimReaderMediaCache(centerIndex, keepDistance = (isCapacitor ? 1 : 2)) {
+			if (rd.webtoon) return;
+
+			const keepUrls = new Set();
+
+			rd.spreadsArray.forEach((spread, spreadIndex) => {
+				const keepSpread = Math.abs(spreadIndex - centerIndex) <= keepDistance;
+
+				[spread.pageObjL, spread.pageObjR]
+					.filter(Boolean)
+					.forEach(page => {
+						if (keepSpread) {
+							if (page.lazySrc && page.lazySrc !== 'mangablankw.png') {
+								keepUrls.add(page.lazySrc);
+							}
+							return;
+						}
+
+						unloadReaderPage(page);
+					});
+			});
+
+			for (const [url, objectURL] of mb.mediaCacheRAM.entries()) {
+				if (keepUrls.has(url)) continue;
+				URL.revokeObjectURL(objectURL);
+				mb.mediaCacheRAM.delete(url);
+			}
+		}
+
+		function getSpreadPreloadCount(spreadIndex) {
+			if (isCapacitor) return 1;
+
+			const spread = rd.spreadsArray[spreadIndex];
+			if (!spread) return rd.preloadCount;
+
+			const spreadSize = [spread.pageObjL, spread.pageObjR]
+				.filter(Boolean)
+				.reduce((sum, page) => sum + (page.size || 0), 0);
+
+			const stackSize = picLoadStackSize();
+
+			if (stackSize > 12_000_000 || spreadSize > 12_000_000) return 1;
+			if (stackSize > 8_000_000 || spreadSize > 8_000_000) return 2;
+			if (stackSize > 5_000_000 || spreadSize > 5_000_000) return 3;
+			if (spreadSize > 2_500_000) return 4;
+
+			return rd.preloadCount;
+		}
+
 		// Actually load media in the selected index, isPreload is true if the population action is
 		// triggered by a preload, so it doesn't trigger further preloads
 
@@ -6742,28 +6965,12 @@
 							//img.src = blobUrl;
 							//await img.decode();
 
+							element.uiPage.spreadIndex = spreadIndex;
+							element.uiPage.isPreload = isPreload;
 							element.uiPage.src = blobUrl;
 							//element.uiPage.blobUrl = blobUrl;
 							element.hasSrc = true;
 							//rd.uiPages[element].src = rd.pagesDataArray[element].url;
-							// Handle successful load
-							element.uiPage.addEventListener('load', () => {
-								element.uiPage.classList.add('loaded');
-								element.uiPage.classList.remove('hidden');
-								element.uiPage.classList.remove('loading');
-								if (isSectionHidden(readerContainer)) {
-									printStack('LX ');
-									return;
-								}
-								const index = rd.picLoadStack.indexOf(element);
-								printStack('L ' + index);
-								if (index !== -1) {
-									rd.picLoadStack.splice(index, 1); // Remove from stack
-								};
-								if (!isPreload) {
-									preloadPages(spreadIndex, rd.preloadCount)
-								}
-							});
 						} catch (error) {
 							console.error(`Failed to load image for element ${element}:`, error);
 							// Handle error (optional: remove from stack or show fallback)
@@ -6782,7 +6989,7 @@
 						//XXX REMOVED Force preload when landing on a cached image
 
 						if (!isPreload) {
-							preloadPages(spreadIndex, rd.preloadCount)
+							preloadPages(spreadIndex, getSpreadPreloadCount(spreadIndex))
 						}
 					}
 				}
@@ -7350,6 +7557,7 @@
 
 			rd.oldSpreadIndex = localOldSpreadIndex;
 			rd.currentSpreadIndex = localNewSpreadIndex;
+			trimReaderMediaCache(localNewSpreadIndex);
 
 			if (isSectionHidden(readerContainer)) return;
 
@@ -7462,6 +7670,25 @@
 			rd.touchLock = false;
 			toggleMenu();
 		});
+
+		bookDetailsDirectionButton.addEventListener('click', cycleBookDetailsReadingDirection);
+		addPressEvents(bookDetailsDirectionButton, scaleDown, scaleUp);
+
+		touchPanel.addEventListener('pointerdown', (event) => {
+			if (event.pointerType !== 'mouse' || event.button !== 0) return;
+			if (rd.webtoon || isSectionHidden(readerContainer)) return;
+			if (rd.scale > 1.01) return;
+			startMouseMagnifier(event);
+		});
+
+		touchPanel.addEventListener('pointermove', (event) => {
+			if (!rd.mouseMagnifierActive) return;
+			applyMouseMagnifier(event.clientX, event.clientY);
+		});
+
+		touchPanel.addEventListener('pointerleave', stopMouseMagnifier);
+		touchPanel.addEventListener('pointercancel', stopMouseMagnifier);
+		document.addEventListener('pointerup', stopMouseMagnifier);
 
 		// Seek function to move to specific spread based on click or drag
 		function seek(event) {
