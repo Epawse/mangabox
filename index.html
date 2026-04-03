@@ -176,9 +176,6 @@
 					</div>
 					<div>
 						<div id="bookDetailsTitle" class="book-details-title"></div>
-						<div class="book-details-direction-row">
-							<button id="bookDetailsDirectionButton" class="book-details-direction-button press-button" type="button"></button>
-						</div>
 						<div class="ul-container">
 							<ul id="bookDetailsSummary">
 							</ul>
@@ -246,6 +243,7 @@
 				<span id="bookName"></span>
 				<span id="readerTheme" data-i18n-title="reader.theme" class="reader-buttons press-button corner-left fa-solid"></span>
 				<span id="readerAnimation" data-i18n-title="reader.animation" class="reader-buttons press-button fa-solid"></span>
+				<span id="readerDirection" class="reader-buttons reader-mode-button press-button">AUTO</span>
 				<span id="readerIncognito" data-i18n-title="reader.incognito" class="reader-buttons press-button corner-right fa-solid fa-ghost"></span>
 			</div>
 
@@ -910,7 +908,7 @@
 					seriesData: null,
 					prevBook: null,
 					nextBook: null,
-					seriesDirectionOverrides: JSON.parse(localStorage.getItem('mb00SeriesDirectionOverrides') ?? '{}'),
+					readerDirectionOverride: 'FOLLOW_SERVER',
 
 					// Screen aspect ratio functions
 					screenAR: getScreenAR(),
@@ -1705,6 +1703,7 @@
 			mb.webtoonScale = Number(localStorage.getItem(`c_${mb.currentUserId}_webtoonScale`) ?? 100);
 			mb.readerScale = Number(localStorage.getItem(`c_${mb.currentUserId}_readerScale`) ?? 100);
 			mb.readerAnimation = Number(localStorage.getItem(`c_${mb.currentUserId}_readerAnimation`) ?? 1)
+			mb.readerDirectionOverride = localStorage.getItem(`c_${mb.currentUserId}_readerDirectionOverride`) ?? 'FOLLOW_SERVER';
 
 		}
 
@@ -3716,9 +3715,8 @@
 			const seriesItem = addItem('div', {
 				className: 'series-item'
 			});
-			const effectiveDirection = getEffectiveReadingDirection(serie);
 			const LNG = serie.metadata?.language ? ((serie.metadata.language != 'en') ? `<span style="background-image:url('flags/${serie.metadata.language}.svg')" class="fa-solid fa-square-full glyph-dark glyph-flag"></span>` : '') : '';
-			const LTR = effectiveDirection ? LTRvals[effectiveDirection] : '';
+			const LTR = serie.metadata?.readingDirection ? LTRvals[serie.metadata.readingDirection] : '';
 			const spacer = ((LNG != '') && (LTR != '')) ? '&nbsp;' : '';
 
 			const seriesTitle = addItem('div', {
@@ -3899,7 +3897,7 @@
 
 			item.mbSeriesRead = (unreadCount == 0);
 
-			item.mbSeriesDirection = effectiveDirection;
+			item.mbSeriesDirection = serie.metadata.readingDirection;
 			item.mbSeriesLanguage = serie.metadata.language;
 
 			seriesItem.append(
@@ -4834,67 +4832,16 @@
 			*/
 		}
 
-		function getSeriesDirectionOverride(seriesId) {
-			return mb.seriesDirectionOverrides?.[seriesId] ?? null;
-		}
-
-		function setSeriesDirectionOverride(seriesId, direction) {
-			mb.seriesDirectionOverrides ??= {};
-			if (direction == null) {
-				delete mb.seriesDirectionOverrides[seriesId];
-			} else {
-				mb.seriesDirectionOverrides[seriesId] = direction;
-			}
-			localStorage.setItem('mb00SeriesDirectionOverrides', JSON.stringify(mb.seriesDirectionOverrides));
-		}
-
 		function getEffectiveReadingDirection(seriesOrId, fallbackDirection = 'RIGHT_TO_LEFT') {
-			const seriesId = typeof seriesOrId === 'object' ? seriesOrId?.id : seriesOrId;
 			const serverDirection = typeof seriesOrId === 'object'
 				? seriesOrId?.metadata?.readingDirection
 				: fallbackDirection;
+			if (serverDirection === 'WEBTOON') return 'WEBTOON';
 
-			return getSeriesDirectionOverride(seriesId) ?? serverDirection ?? fallbackDirection;
-		}
-
-		function directionButtonLabel(direction, overrideDirection = null) {
-			const labels = {
-				RIGHT_TO_LEFT: 'Reading: RTL',
-				LEFT_TO_RIGHT: 'Reading: LTR',
-				WEBTOON: 'Reading: Webtoon',
-			};
-
-			if (overrideDirection == null) {
-				return `${labels[direction] ?? 'Reading: RTL'} (Follow server)`;
-			}
-
-			return `${labels[overrideDirection] ?? 'Reading: RTL'} (Override)`;
-		}
-
-		function refreshBookDetailsDirectionButton() {
-			if (!mb.seriesData) return;
-
-			const overrideDirection = getSeriesDirectionOverride(mb.seriesData.id);
-			const effectiveDirection = getEffectiveReadingDirection(mb.seriesData);
-			bookDetailsDirectionButton.innerText = directionButtonLabel(effectiveDirection, overrideDirection);
-		}
-
-		function cycleBookDetailsReadingDirection() {
-			if (!mb.seriesData) return;
-
-			const serverDirection = mb.seriesData.metadata?.readingDirection ?? 'RIGHT_TO_LEFT';
-			const cycle = [null, 'RIGHT_TO_LEFT', 'LEFT_TO_RIGHT', 'WEBTOON'];
-			const currentOverride = getSeriesDirectionOverride(mb.seriesData.id);
-			const currentIndex = cycle.findIndex(value => value === currentOverride);
-			const nextOverride = cycle[(currentIndex + 1 + cycle.length) % cycle.length];
-
-			if (nextOverride === serverDirection) {
-				setSeriesDirectionOverride(mb.seriesData.id, null);
-			} else {
-				setSeriesDirectionOverride(mb.seriesData.id, nextOverride);
-			}
-
-			refreshBookDetailsDirectionButton();
+			const overrideDirection = mb.readerDirectionOverride ?? 'FOLLOW_SERVER';
+			return overrideDirection === 'FOLLOW_SERVER'
+				? (serverDirection ?? fallbackDirection)
+				: overrideDirection;
 		}
 
 		function openCurrentBookFromDetails() {
@@ -4940,7 +4887,6 @@
 			mb.currentBook = book;
 			mb.prevBook = await callAPI(`c_books${book.id}prev`, `/api/v1/books/${book.id}/previous`) || null;
 			mb.nextBook = await callAPI(`c_books${book.id}next`, `/api/v1/books/${book.id}/next`) || null;
-			refreshBookDetailsDirectionButton();
 
 		}
 
@@ -5781,6 +5727,7 @@
 
 			changeReaderTheme();
 			changeReaderAnimation();
+			changeReaderDirection();
 
 			sectionShow(readerContainer);
 			sectionShow(readerOverlay);
@@ -5924,6 +5871,29 @@
 
 		}
 
+		function changeReaderDirection() {
+			const labels = {
+				FOLLOW_SERVER: 'AUTO',
+				RIGHT_TO_LEFT: 'RTL',
+				LEFT_TO_RIGHT: 'LTR',
+			};
+
+			readerDirection.innerText = labels[mb.readerDirectionOverride] ?? 'AUTO';
+			readerDirection.title = `Reading direction: ${readerDirection.innerText}`;
+		}
+
+		function reloadCurrentReaderDirection() {
+			if (isSectionHidden(readerContainer) || !mb.currentBook || !mb.seriesData) return;
+
+			history.replaceState(null, '', `${mb.basePath}#bookread
+				?library_id=${rd.libraryId}
+				&series_id=${rd.seriesId}
+				&book_id=${rd.bookId}
+				&dir=${getEffectiveReadingDirection(mb.seriesData, rd.direction)}
+				&pg=${rd.currentPage}`);
+			loadContent();
+		}
+
 		readerTheme.addEventListener('click', () => {
 			mb.readerThemePrefs = (mb.readerThemePrefs + 1) % mb.readerThemeControl.length;
 			changeReaderTheme();
@@ -5932,6 +5902,15 @@
 		readerAnimation.addEventListener('click', () => {
 			mb.readerAnimation = (mb.readerAnimation + 1) % mb.readerAnimationControl.length;
 			changeReaderAnimation();
+		});
+
+		readerDirection.addEventListener('click', () => {
+			const cycle = ['FOLLOW_SERVER', 'RIGHT_TO_LEFT', 'LEFT_TO_RIGHT'];
+			const currentIndex = cycle.indexOf(mb.readerDirectionOverride);
+			mb.readerDirectionOverride = cycle[(currentIndex + 1 + cycle.length) % cycle.length];
+			localStorage.setItem(`c_${mb.currentUserId}_readerDirectionOverride`, mb.readerDirectionOverride);
+			changeReaderDirection();
+			reloadCurrentReaderDirection();
 		});
 
 		// Setup incognito button
@@ -7670,9 +7649,6 @@
 			rd.touchLock = false;
 			toggleMenu();
 		});
-
-		bookDetailsDirectionButton.addEventListener('click', cycleBookDetailsReadingDirection);
-		addPressEvents(bookDetailsDirectionButton, scaleDown, scaleUp);
 
 		touchPanel.addEventListener('pointerdown', (event) => {
 			if (event.pointerType !== 'mouse' || event.button !== 0) return;

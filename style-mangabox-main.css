@@ -1938,33 +1938,6 @@ a {
 	padding-right: 50px;
 }
 
-.book-details-direction-row {
-	position: absolute;
-	left: 170px;
-	right: 55px;
-	top: calc(var(--mb-dialog-padding) + var(--mb-dialog-button-height) + 6px);
-	height: 28px;
-	display: flex;
-	align-items: center;
-}
-
-.book-details-direction-button {
-	height: 28px;
-	padding: 0 12px;
-	border: 0;
-	border-radius: 14px;
-	background: var(--mb-placeholder-color);
-	color: var(--mb-text);
-	font-size: 12px;
-	line-height: 28px;
-	white-space: nowrap;
-	cursor: pointer;
-	transition: var(--mb-button-transition);
-}
-
-.book-details-direction-button:hover {
-	opacity: 0.85;
-}
 
 .book-details-pic-container {
 	display: flex;
