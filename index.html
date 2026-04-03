@@ -5575,6 +5575,7 @@
 
 			turnTimeout: null,
 			pageTurning: null,
+			wheelTurnTimeout: null,
 
 			turnTime: 500,				// Duration of turning page animation
 			scrollSpeed: 500,			// Duration of spread page scrolling
@@ -6848,6 +6849,14 @@
 			jumpToSpread(!rd.rtl ? spreadsTotal() - 1 : 0);
 		}
 
+		function handlePrevPage() {
+			rd.rtl ? handleRightArrow() : handleLeftArrow();
+		}
+
+		function handleNextPage() {
+			rd.rtl ? handleLeftArrow() : handleRightArrow();
+		}
+
 		function handleSmallThumbs() {
 			setThumbZoom(false);
 		};
@@ -7528,6 +7537,30 @@
 				rd.isDraggingProgressBar = false;
 			}
 		});
+
+		document.addEventListener('wheel', (event) => {
+			const readerVisible = !isSectionHidden(readerContainer);
+			if (!readerVisible || rd.webtoon) return;
+			if (event.ctrlKey || event.metaKey) return;
+			if (!isSectionHidden(controlPanel) && controlPanel.contains(event.target)) return;
+
+			const dominantDelta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+			if (Math.abs(dominantDelta) < 8) return;
+
+			event.preventDefault();
+
+			if (rd.wheelTurnTimeout || rd.isDraggingProgressBar) return;
+
+			if (dominantDelta > 0) {
+				handleNextPage();
+			} else {
+				handlePrevPage();
+			}
+
+			rd.wheelTurnTimeout = setTimeout(() => {
+				rd.wheelTurnTimeout = null;
+			}, 220);
+		}, { passive: false });
 
 		//TODO: RIMUOVERE ASYNC DA QUI
 		document.addEventListener('keydown', async (event) => {
