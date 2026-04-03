@@ -852,9 +852,23 @@ div.single-page {
 }
 
 #topControls {
-	grid-template-columns: var(--mb-pill-width) 1fr var(--mb-pill-width) var(--mb-pill-width) var(--mb-pill-width);
+	grid-template-columns: var(--mb-dialog-button-height) minmax(0, 1fr) auto;
 	top: 0px;
 	box-shadow: 0 2px 15px rgba(0, 0, 0, 0.15);
+}
+
+#topControlsActions {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 12px;
+	min-width: 0;
+}
+
+.reader-button-group {
+	display: flex;
+	align-items: center;
+	min-width: 0;
 }
 
 #controlPanel {
@@ -1056,7 +1070,7 @@ div.single-page {
 }
 
 .reader-mode-button {
-	width: 56px;
+	width: 52px;
 	font-size: 11px;
 	font-weight: 700;
 	letter-spacing: 0.5px;
