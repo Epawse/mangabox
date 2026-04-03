@@ -244,6 +244,8 @@
 				<span id="readerTheme" data-i18n-title="reader.theme" class="reader-buttons press-button corner-left fa-solid"></span>
 				<span id="readerAnimation" data-i18n-title="reader.animation" class="reader-buttons press-button fa-solid"></span>
 				<span id="readerDirection" class="reader-buttons reader-mode-button press-button">AUTO</span>
+				<span id="readerPairing" class="reader-buttons reader-mode-button press-button">AUTO</span>
+				<span id="readerFit" class="reader-buttons reader-mode-button press-button">FILL</span>
 				<span id="readerIncognito" data-i18n-title="reader.incognito" class="reader-buttons press-button corner-right fa-solid fa-ghost"></span>
 			</div>
 
@@ -909,6 +911,11 @@
 					prevBook: null,
 					nextBook: null,
 					readerDirectionOverride: 'FOLLOW_SERVER',
+					readerPairingOverrides: {},
+					readerFitOverrides: {},
+					readerAutoCropCache: new Map(),
+					readerAutoCropMeta: new Map(),
+					readerAutoCropLimit: 80,
 
 					// Screen aspect ratio functions
 					screenAR: getScreenAR(),
@@ -1280,11 +1287,7 @@
 
 		//MB API Call Function 
 
-		function delay(ms) {
-			return new Promise(resolve => setTimeout(resolve, ms));
-		}
-
-		async function callAPI(cacheKey, API_url, method = 'GET', body = null, returnval = true, obfetch = false, retryCount = 0) {
+		async function callAPI(cacheKey, API_url, method = 'GET', body = null, returnval = true, obfetch = false) {
 			const db = await openIndexedDB();
 
 			if (offlineSession) {
@@ -1339,20 +1342,7 @@
 				console.error(`Fetch error for ${API_url}:`, error);
 				setNetworkStatus('offline');
 
-				if (cacheKey != null) {
-					const cached = await getCachedData(db, cacheKey);
-					if (cached) {
-						console.warn(`Fetch failed, using cached data for ${API_url}`);
-						return cached;
-					}
-				}
-
-				if (method === 'GET' && retryCount < 1) {
-					await delay(250);
-					return callAPI(cacheKey, API_url, method, body, returnval, obfetch, retryCount + 1);
-				}
-
-				return null;
+				return (callAPI(cacheKey, API_url, method, body, returnval));
 			}
 		}
 		/*
@@ -1704,6 +1694,16 @@
 			mb.readerScale = Number(localStorage.getItem(`c_${mb.currentUserId}_readerScale`) ?? 100);
 			mb.readerAnimation = Number(localStorage.getItem(`c_${mb.currentUserId}_readerAnimation`) ?? 1)
 			mb.readerDirectionOverride = localStorage.getItem(`c_${mb.currentUserId}_readerDirectionOverride`) ?? 'FOLLOW_SERVER';
+			try {
+				mb.readerPairingOverrides = JSON.parse(localStorage.getItem(`c_${mb.currentUserId}_readerPairingOverrides`) || '{}');
+			} catch {
+				mb.readerPairingOverrides = {};
+			}
+			try {
+				mb.readerFitOverrides = JSON.parse(localStorage.getItem(`c_${mb.currentUserId}_readerFitOverrides`) || '{}');
+			} catch {
+				mb.readerFitOverrides = {};
+			}
 
 		}
 
@@ -4844,6 +4844,38 @@
 				: overrideDirection;
 		}
 
+		function getReaderPairingOverride(seriesId = rd.seriesId) {
+			if (!seriesId) return 'FOLLOW_SERVER';
+			return mb.readerPairingOverrides?.[seriesId] ?? 'FOLLOW_SERVER';
+		}
+
+		function setReaderPairingOverride(seriesId, override) {
+			if (!seriesId) return;
+			if (override === 'FOLLOW_SERVER') {
+				delete mb.readerPairingOverrides[seriesId];
+			} else {
+				mb.readerPairingOverrides[seriesId] = override;
+			}
+			localStorage.setItem(`c_${mb.currentUserId}_readerPairingOverrides`, JSON.stringify(mb.readerPairingOverrides));
+		}
+
+		function getEffectiveNoWhitePage(defaultNoWhitePage, seriesId = rd.seriesId) {
+			return getReaderPairingOverride(seriesId) === 'SHIFT'
+				? !defaultNoWhitePage
+				: defaultNoWhitePage;
+		}
+
+		function getReaderFitOverride(bookId = rd.bookId) {
+			if (!bookId) return 'FILL';
+			return mb.readerFitOverrides?.[bookId] ?? 'FILL';
+		}
+
+		function setReaderFitOverride(bookId, override) {
+			if (!bookId) return;
+			mb.readerFitOverrides[bookId] = override;
+			localStorage.setItem(`c_${mb.currentUserId}_readerFitOverrides`, JSON.stringify(mb.readerFitOverrides));
+		}
+
 		function openCurrentBookFromDetails() {
 			if (!mb.currentBook || !mb.seriesData) return;
 			navigateToReadBook(mb.currentBook, getEffectiveReadingDirection(mb.seriesData));
@@ -5643,6 +5675,7 @@
 			prevBook: null,
 
 			titleBarColor: 'black',
+			currentViewerRatio: 1,
 
 			scale: 1,
 			mouseMagnifierActive: false,
@@ -5664,6 +5697,7 @@
 						&series_id=${book.seriesId}
 						&book_id=${book.id}
 						&dir=${readingDirection}
+						&pair=${getReaderPairingOverride(book.seriesId)}
 						&pg=${force ? 1 : (book.readProgress ? book.readProgress.page : 1)}`);
 		}
 
@@ -5728,6 +5762,8 @@
 			changeReaderTheme();
 			changeReaderAnimation();
 			changeReaderDirection();
+			changeReaderPairing();
+			changeReaderFit();
 
 			sectionShow(readerContainer);
 			sectionShow(readerOverlay);
@@ -5745,8 +5781,6 @@
 
 		// Reader cleanup functions to remove all dangling spreads and pages
 		function clearReader() {
-			clearmediaCacheRAM();
-
 			// Cleanup ForeEdge and drop shadows
 			['foreEdgeL', 'foreEdgeR', 'dropShadowL', 'dropShadowR'].forEach(key => {
 				if (rd[key]) {
@@ -5882,16 +5916,55 @@
 			readerDirection.title = `Reading direction: ${readerDirection.innerText}`;
 		}
 
-		function reloadCurrentReaderDirection() {
-			if (isSectionHidden(readerContainer) || !mb.currentBook || !mb.seriesData) return;
+		function changeReaderPairing() {
+			const labels = {
+				FOLLOW_SERVER: 'AUTO',
+				SHIFT: 'SHIFT',
+			};
+			const pairingOverride = getReaderPairingOverride(rd.seriesId);
+			readerPairing.innerText = labels[pairingOverride] ?? 'AUTO';
+			readerPairing.title = `Spread pairing: ${readerPairing.innerText}`;
+			readerPairing.style.display = rd.webtoon ? 'none' : '';
+		}
 
-			history.replaceState(null, '', `${mb.basePath}#bookread
+		function changeReaderFit() {
+			const fitMode = getReaderFitOverride(rd.bookId);
+			readerFit.innerText = fitMode;
+			readerFit.title = `Page boundary mode: ${fitMode}`;
+			readerFit.style.display = rd.webtoon ? 'none' : '';
+		}
+
+		function buildCurrentReaderHash(direction = rd.direction, page = rd.currentPage) {
+			return `${mb.basePath}#bookread
 				?library_id=${rd.libraryId}
 				&series_id=${rd.seriesId}
 				&book_id=${rd.bookId}
-				&dir=${getEffectiveReadingDirection(mb.seriesData, rd.direction)}
-				&pg=${rd.currentPage}`);
-			loadContent();
+				&dir=${direction}
+				&pair=${getReaderPairingOverride(rd.seriesId)}
+				&pg=${page}`;
+		}
+
+		async function refreshCurrentReader(direction = rd.direction, page = rd.currentPage) {
+			if (isSectionHidden(readerContainer) || !rd.bookId) return;
+
+			history.replaceState(null, '', buildCurrentReaderHash(direction, page));
+			purgeLoading();
+			await openBookReader(rd.libraryId, rd.seriesId, rd.bookId, direction, page);
+		}
+
+		function reloadCurrentReaderDirection() {
+			if (isSectionHidden(readerContainer) || !mb.currentBook || !mb.seriesData) return;
+			refreshCurrentReader(getEffectiveReadingDirection(mb.seriesData, rd.direction), rd.currentPage);
+		}
+
+		function reloadCurrentReaderPairing() {
+			if (isSectionHidden(readerContainer) || !rd.seriesId) return;
+			refreshCurrentReader(rd.direction, rd.currentPage);
+		}
+
+		function reloadCurrentReaderFit() {
+			if (isSectionHidden(readerContainer) || !rd.bookId) return;
+			refreshCurrentReader(rd.direction, rd.currentPage);
 		}
 
 		readerTheme.addEventListener('click', () => {
@@ -5911,6 +5984,25 @@
 			localStorage.setItem(`c_${mb.currentUserId}_readerDirectionOverride`, mb.readerDirectionOverride);
 			changeReaderDirection();
 			reloadCurrentReaderDirection();
+		});
+
+		readerPairing.addEventListener('click', () => {
+			if (rd.webtoon) return;
+			const next = getReaderPairingOverride(rd.seriesId) === 'SHIFT' ? 'FOLLOW_SERVER' : 'SHIFT';
+			setReaderPairingOverride(rd.seriesId, next);
+			changeReaderPairing();
+			reloadCurrentReaderPairing();
+		});
+
+		readerFit.addEventListener('click', () => {
+			if (rd.webtoon) return;
+			const cycle = ['FILL', 'FIT', 'AUTO'];
+			const current = getReaderFitOverride(rd.bookId);
+			const currentIndex = cycle.indexOf(current);
+			const next = cycle[(currentIndex + 1 + cycle.length) % cycle.length];
+			setReaderFitOverride(rd.bookId, next);
+			changeReaderFit();
+			reloadCurrentReaderFit();
 		});
 
 		// Setup incognito button
@@ -6073,7 +6165,7 @@
 			if (!nextBookPanel.classList.contains('hidden')) nextBookPanel.classList.add('hidden');
 
 			const noCover = bookData.metadata.tags.includes('no-cover');
-			const noWhitePage = bookData.metadata.tags.includes('no-blank-page');
+			const noWhitePage = getEffectiveNoWhitePage(bookData.metadata.tags.includes('no-blank-page'), rd.seriesId);
 			const coverIsPageOne = bookData.metadata.tags.includes('cover-is-page-one');
 
 			const pagesData = !rd.webtoon ?
@@ -6115,11 +6207,231 @@
 			item.style.height = `calc(min(${100 / ratio}vw, var(--mb-reader-scale) / 100 * 100vh) )`;
 		}
 
+		function setReaderViewerRatio(ratio) {
+			const safeRatio = Math.max(0.2, ratio || mb.readerMaxRatio || 1);
+			rd.currentViewerRatio = safeRatio;
+			readerViewer.style.height = `calc(min(${100 / (0.5 * safeRatio)}vw, var(--mb-reader-scale) / 100 * 100vh))`;
+			readerViewer.style.width = `calc(min(200vw, var(--mb-reader-scale) / 100 * ${safeRatio} * 100vh))`;
+		}
+
 		function buildSizeCV(item, ratio) {
 			//item.style.objectFit = 'fill';
 			item.style.objectPosition = 'center center';
 			item.style.width = `calc(min(100vw, var(--mb-reader-scale) / 100 * ${ratio} * 100vh))`;
 			item.style.height = `calc(min(${100 / ratio}vw, var(--mb-reader-scale) / 100 * 100vh) )`;
+		}
+
+		function applyReaderFitMode(pageObjectL, pageObjectR) {
+			const fitMode = getReaderFitOverride(rd.bookId);
+
+			if (fitMode === 'FIT') {
+				pageObjectL.uiPage.style.float = 'none';
+				pageObjectR.uiPage.style.float = 'none';
+				pageObjectL.uiPage.style.width = '100%';
+				pageObjectR.uiPage.style.width = '100%';
+				pageObjectL.uiPage.style.height = '100%';
+				pageObjectR.uiPage.style.height = '100%';
+				pageObjectL.uiPage.style.objectFit = 'contain';
+				pageObjectR.uiPage.style.objectFit = 'contain';
+				pageObjectL.uiPage.style.objectPosition = 'right center';
+				pageObjectR.uiPage.style.objectPosition = 'left center';
+				return;
+			}
+
+			if (fitMode === 'AUTO') {
+				pageObjectL.uiPage.style.float = 'none';
+				pageObjectR.uiPage.style.float = 'none';
+				pageObjectL.uiPage.style.width = '100%';
+				pageObjectR.uiPage.style.width = '100%';
+				pageObjectL.uiPage.style.height = '100%';
+				pageObjectR.uiPage.style.height = '100%';
+				pageObjectL.uiPage.style.objectFit = 'contain';
+				pageObjectR.uiPage.style.objectFit = 'contain';
+				pageObjectL.uiPage.style.objectPosition = 'right center';
+				pageObjectR.uiPage.style.objectPosition = 'left center';
+				return;
+			}
+
+			pageObjectL.uiPage.style.float = 'none';
+			pageObjectR.uiPage.style.float = 'none';
+			pageObjectL.uiPage.style.width = '100%';
+			pageObjectR.uiPage.style.width = '100%';
+			pageObjectL.uiPage.style.height = '100%';
+			pageObjectR.uiPage.style.height = '100%';
+			pageObjectL.uiPage.style.objectFit = 'cover';
+			pageObjectR.uiPage.style.objectFit = 'cover';
+			pageObjectL.uiPage.style.objectPosition = 'left center';
+			pageObjectR.uiPage.style.objectPosition = 'right center';
+		}
+
+		function isMostlyWhitePixel(data, index, threshold = 245) {
+			const alpha = data[index + 3];
+			return alpha < 16 || (
+				data[index] >= threshold &&
+				data[index + 1] >= threshold &&
+				data[index + 2] >= threshold
+			);
+		}
+
+		function scanAutoCropMargins(imageData, width, height) {
+			const maxCropCols = Math.floor(width * 0.18);
+			const allowedInkRatio = 0.01;
+
+			function isBlankColumn(x) {
+				let ink = 0;
+				for (let y = 0; y < height; y++) {
+					const idx = (y * width + x) * 4;
+					if (!isMostlyWhitePixel(imageData, idx)) ink++;
+				}
+				return (ink / height) <= allowedInkRatio;
+			}
+
+			let left = 0;
+			while (left < maxCropCols && isBlankColumn(left)) left++;
+
+			let right = 0;
+			while (right < maxCropCols && isBlankColumn(width - 1 - right)) right++;
+
+			const crop = {
+				left: left / width,
+				right: right / width,
+				top: 0,
+				bottom: 0,
+			};
+
+			if ((crop.left + crop.right) > 0.3) {
+				return null;
+			}
+
+			if ((crop.left + crop.right) < 0.01) {
+				return null;
+			}
+
+			return crop;
+		}
+
+		function setReaderAutoCropObjectUrl(key, objectUrl) {
+			if (mb.readerAutoCropCache.has(key)) {
+				const prev = mb.readerAutoCropCache.get(key);
+				if (prev !== objectUrl) URL.revokeObjectURL(prev);
+				mb.readerAutoCropCache.delete(key);
+			}
+			mb.readerAutoCropCache.set(key, objectUrl);
+			if (mb.readerAutoCropCache.size > mb.readerAutoCropLimit) {
+				const oldestKey = mb.readerAutoCropCache.keys().next().value;
+				URL.revokeObjectURL(mb.readerAutoCropCache.get(oldestKey));
+				mb.readerAutoCropCache.delete(oldestKey);
+			}
+		}
+
+		function loadImageFromUrl(url) {
+			return new Promise((resolve, reject) => {
+				const img = new Image();
+				img.onload = () => resolve(img);
+				img.onerror = reject;
+				img.src = url;
+			});
+		}
+
+		async function getReaderAutoCropMargins(cacheKey, originalUrl) {
+			if (mb.readerAutoCropMeta.has(cacheKey)) {
+				return mb.readerAutoCropMeta.get(cacheKey);
+			}
+
+			const img = await loadImageFromUrl(originalUrl);
+			const scale = Math.min(1, 256 / Math.max(img.naturalWidth, img.naturalHeight));
+			const width = Math.max(32, Math.round(img.naturalWidth * scale));
+			const height = Math.max(32, Math.round(img.naturalHeight * scale));
+			const canvas = document.createElement('canvas');
+			canvas.width = width;
+			canvas.height = height;
+			const ctx = canvas.getContext('2d', { willReadFrequently: true });
+			ctx.drawImage(img, 0, 0, width, height);
+			const crop = scanAutoCropMargins(ctx.getImageData(0, 0, width, height).data, width, height);
+			mb.readerAutoCropMeta.set(cacheKey, crop);
+			return crop;
+		}
+
+		function getPageDisplayAR(pageObject) {
+			return pageObject?.displayAR ?? pageObject?.AR ?? (mb.readerMaxRatio * 0.5);
+		}
+
+		function getSpreadDisplayAR(spreadObject) {
+			if (!spreadObject) return mb.readerMaxRatio;
+			if (getReaderFitOverride(rd.bookId) === 'AUTO' && spreadObject.spreadKind === 'two-pages') {
+				return Math.max(0.2, getPageDisplayAR(spreadObject.pageObjL) + getPageDisplayAR(spreadObject.pageObjR));
+			}
+			return mb.readerMaxRatio;
+		}
+
+		function updateReaderShellForSpread(spreadIndex) {
+			if (rd.webtoon) return;
+			const spreadObject = rd.spreadsArray?.[spreadIndex];
+			setReaderViewerRatio(getSpreadDisplayAR(spreadObject));
+		}
+
+		function applyAutoSpreadSizing(spreadObject) {
+			if (!spreadObject || spreadObject.spreadKind !== 'two-pages') return;
+			const fitMode = getReaderFitOverride(rd.bookId);
+			if (fitMode !== 'AUTO') return;
+
+			const leftAR = getPageDisplayAR(spreadObject.pageObjL);
+			const rightAR = getPageDisplayAR(spreadObject.pageObjR);
+			const spreadAR = Math.max(0.2, leftAR + rightAR);
+
+			buildSize2P(spreadObject.uiItem, spreadAR);
+			spreadObject.uiItem.style.width = `calc(min(200vw, var(--mb-reader-scale) / 100 * ${spreadAR} * 100vh))`;
+
+			buildSize(spreadObject.pageObjL.uiContainer, leftAR);
+			buildSize(spreadObject.pageObjR.uiContainer, rightAR);
+			if (rd.spreadsArray?.[rd.currentSpreadIndex] === spreadObject) {
+				updateReaderShellForSpread(rd.currentSpreadIndex);
+			}
+		}
+
+		async function getReaderDisplayUrl(element, originalUrl) {
+			const fitMode = getReaderFitOverride(rd.bookId);
+			if (fitMode !== 'AUTO' || element.uiPage.dataset.autoCropEnabled !== '1') {
+				element.displayAR = element.AR;
+				return originalUrl;
+			}
+
+			const cacheKey = element.lazySrc;
+
+			if (mb.readerAutoCropCache.has(cacheKey)) {
+				const cached = mb.readerAutoCropCache.get(cacheKey);
+				mb.readerAutoCropCache.delete(cacheKey);
+				mb.readerAutoCropCache.set(cacheKey, cached);
+				const cachedCrop = mb.readerAutoCropMeta.get(cacheKey);
+				element.displayAR = cachedCrop ? (element.AR * (1 - cachedCrop.left - cachedCrop.right)) : element.AR;
+				return cached;
+			}
+
+			const crop = await getReaderAutoCropMargins(cacheKey, originalUrl);
+			if (!crop) {
+				element.displayAR = element.AR;
+				return originalUrl;
+			}
+			element.displayAR = element.AR * (1 - crop.left - crop.right);
+
+			const img = await loadImageFromUrl(originalUrl);
+			const sx = Math.max(0, Math.round(img.naturalWidth * crop.left));
+			const sy = Math.max(0, Math.round(img.naturalHeight * crop.top));
+			const sw = Math.max(1, Math.round(img.naturalWidth * (1 - crop.left - crop.right)));
+			const sh = Math.max(1, Math.round(img.naturalHeight * (1 - crop.top - crop.bottom)));
+
+			const canvas = document.createElement('canvas');
+			canvas.width = sw;
+			canvas.height = sh;
+			const ctx = canvas.getContext('2d');
+			ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+
+			const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+			if (!blob) return originalUrl;
+
+			const objectUrl = URL.createObjectURL(blob);
+			setReaderAutoCropObjectUrl(cacheKey, objectUrl);
+			return objectUrl;
 		}
 
 		// Size the spread for a two pages spread with fit on page
@@ -6234,10 +6546,8 @@
 				pageNum: (isBlank || isHidden) ? '' : pageData.pageNum,
 				isCurrent: (isBlank || isHidden) ? false : pageData.isCurrent,
 				AR: isBlank ? null : pageData.AR,
+				displayAR: isBlank ? null : pageData.AR,
 			}
-
-			pageItem.uiPage.pageItem = pageItem;
-			pageItem.uiPage.addEventListener('load', onReaderPageLoaded);
 
 			if ((pageData != 'blank') && (pageData != 'hidden')) addLazyLoading(pageItem.uiThumb);
 			pageItem.uiContainer.append(pageItem.uiPage);
@@ -6572,10 +6882,7 @@
 
 			mb.readerMaxRatio = computeReaderMaxRatio(serverPageData, 1.5);
 
-			// readerViewer.style.height='100vh';
-			readerViewer.style.height = `calc(min(${100 / (0.5 * mb.readerMaxRatio)}vw, var(--mb-reader-scale) / 100 * 100vh))`;
-			//readerViewer.style.width=`calc(${mb.readerMaxRatio} * 100vh)`;
-			readerViewer.style.width = `calc(min(200vw, var(--mb-reader-scale) / 100 * ${mb.readerMaxRatio} * 100vh))`;
+			setReaderViewerRatio(mb.readerMaxRatio);
 
 			mb.readerHorizontal = isReaderHorizontal(mb.screenAR);
 			thumbStripInner.style.flexDirection = rd.rtl ? 'row-reverse' : 'row';
@@ -6708,22 +7015,22 @@
 					pageObjectR.uiContainer,
 				);
 
-				//TODO MA questo non è sovrascritto dal successivo?
-				buildSize2P(spreadObject.uiItem, mb.readerMaxRatio);
-				//TODO Ma questo serve???? Farlo uguale a readerViewer?
-				spreadObject.uiItem.style.width = `calc(min(200vw, var(--mb-reader-scale) / 100 * ${mb.readerMaxRatio} * 100vh))`;
+				const initialSpreadAR = getReaderFitOverride(rd.bookId) === 'AUTO'
+					? (getPageDisplayAR(pageObjectL) + getPageDisplayAR(pageObjectR))
+					: mb.readerMaxRatio;
 
-				buildSize(pageObjectL.uiContainer, mb.readerMaxRatio * 0.5);
-				buildSize(pageObjectR.uiContainer, mb.readerMaxRatio * 0.5);
+				buildSize2P(spreadObject.uiItem, initialSpreadAR);
+				spreadObject.uiItem.style.width = `calc(min(200vw, var(--mb-reader-scale) / 100 * ${initialSpreadAR} * 100vh))`;
 
-				pageObjectL.uiPage.style.float = 'right';
-				pageObjectR.uiPage.style.float = 'left';
-				pageObjectL.uiPage.style.objectFit = 'cover';
-				pageObjectR.uiPage.style.objectFit = 'cover';
-				pageObjectL.uiPage.style.objectPosition = 'left';
-				pageObjectR.uiPage.style.objectPosition = 'right';
-				pageObjectL.uiPage.style.height = pageObjectL.uiContainer.style.height;
-				pageObjectR.uiPage.style.height = pageObjectR.uiContainer.style.height;
+				if (getReaderFitOverride(rd.bookId) === 'AUTO') {
+					buildSize(pageObjectL.uiContainer, getPageDisplayAR(pageObjectL));
+					buildSize(pageObjectR.uiContainer, getPageDisplayAR(pageObjectR));
+				} else {
+					buildSize(pageObjectL.uiContainer, mb.readerMaxRatio * 0.5);
+					buildSize(pageObjectR.uiContainer, mb.readerMaxRatio * 0.5);
+				}
+
+				applyReaderFitMode(pageObjectL, pageObjectR);
 
 				if ((pageObjectL.isCurrent) || (pageObjectR.isCurrent)) rd.currentSpreadIndex = index;
 
@@ -6732,8 +7039,12 @@
 
 					pageObjectL.uiContainer.classList.add('cover-page-RTL');
 					pageObjectR.uiContainer.classList.add('cover-page-LTR');
+					pageObjectL.uiPage.dataset.autoCropEnabled = '0';
+					pageObjectR.uiPage.dataset.autoCropEnabled = '0';
 					pageObjectL.uiContainer.style['marginLeft'] = 'auto';
 					pageObjectR.uiContainer.style['marginRight'] = 'auto';
+					pageObjectL.uiPage.style.objectFit = 'cover';
+					pageObjectR.uiPage.style.objectFit = 'cover';
 
 					buildSizeCV(pageObjectL.uiPage, mb.readerMaxRatio * 0.5);
 					buildSizeCV(pageObjectR.uiPage, mb.readerMaxRatio * 0.5);
@@ -6746,6 +7057,8 @@
 
 					pageObjectL.uiContainer.classList.add('left-page');
 					pageObjectR.uiContainer.classList.add('right-page');
+					pageObjectL.uiPage.dataset.autoCropEnabled = '1';
+					pageObjectR.uiPage.dataset.autoCropEnabled = '1';
 
 					pageObjectL.uiThumb.style.aspectRatio = pageObjectL.AR ?? pageObjectR.AR;
 					pageObjectR.uiThumb.style.aspectRatio = pageObjectR.AR ?? pageObjectL.AR;
@@ -6767,6 +7080,12 @@
 
 					pageObjectL.uiContainer.classList.add('left-page');
 					pageObjectR.uiContainer.classList.add('right-page');
+					pageObjectL.uiPage.dataset.autoCropEnabled = '0';
+					pageObjectR.uiPage.dataset.autoCropEnabled = '0';
+					pageObjectL.uiPage.style.objectFit = 'cover';
+					pageObjectR.uiPage.style.objectFit = 'cover';
+					pageObjectL.uiPage.style.objectPosition = 'left';
+					pageObjectR.uiPage.style.objectPosition = 'right';
 
 					buildSize(pageObjectL.uiPage, pageObjectL.AR * 0.5);
 					buildSize(pageObjectR.uiPage, pageObjectR.AR * 0.5);
@@ -6829,93 +7148,6 @@
 			console.log(out);
 		}
 
-		function onReaderPageLoaded(event) {
-			const page = event.currentTarget;
-			const element = page.pageItem;
-			const spreadIndex = page.spreadIndex;
-			const isPreload = page.isPreload === true;
-
-			page.classList.add('loaded');
-			page.classList.remove('hidden');
-			page.classList.remove('loading');
-
-			if (!element) return;
-			if (isSectionHidden(readerContainer)) {
-				printStack('LX ');
-				return;
-			}
-
-			const index = rd.picLoadStack.indexOf(element);
-			printStack('L ' + index);
-			if (index !== -1) {
-				rd.picLoadStack.splice(index, 1);
-			}
-
-			if (!isPreload) {
-				preloadPages(spreadIndex, getSpreadPreloadCount(spreadIndex));
-			}
-		}
-
-		function unloadReaderPage(page) {
-			if (!page || !page.hasSrc) return;
-
-			page.uiPage.src = 'transparent.png';
-			page.uiPage.classList.remove('loaded', 'finished', 'loading');
-			page.uiPage.classList.add('hidden');
-			page.uiPage.spreadIndex = null;
-			page.uiPage.isPreload = false;
-			page.hasSrc = false;
-		}
-
-		function trimReaderMediaCache(centerIndex, keepDistance = (isCapacitor ? 1 : 2)) {
-			if (rd.webtoon) return;
-
-			const keepUrls = new Set();
-
-			rd.spreadsArray.forEach((spread, spreadIndex) => {
-				const keepSpread = Math.abs(spreadIndex - centerIndex) <= keepDistance;
-
-				[spread.pageObjL, spread.pageObjR]
-					.filter(Boolean)
-					.forEach(page => {
-						if (keepSpread) {
-							if (page.lazySrc && page.lazySrc !== 'mangablankw.png') {
-								keepUrls.add(page.lazySrc);
-							}
-							return;
-						}
-
-						unloadReaderPage(page);
-					});
-			});
-
-			for (const [url, objectURL] of mb.mediaCacheRAM.entries()) {
-				if (keepUrls.has(url)) continue;
-				URL.revokeObjectURL(objectURL);
-				mb.mediaCacheRAM.delete(url);
-			}
-		}
-
-		function getSpreadPreloadCount(spreadIndex) {
-			if (isCapacitor) return 1;
-
-			const spread = rd.spreadsArray[spreadIndex];
-			if (!spread) return rd.preloadCount;
-
-			const spreadSize = [spread.pageObjL, spread.pageObjR]
-				.filter(Boolean)
-				.reduce((sum, page) => sum + (page.size || 0), 0);
-
-			const stackSize = picLoadStackSize();
-
-			if (stackSize > 12_000_000 || spreadSize > 12_000_000) return 1;
-			if (stackSize > 8_000_000 || spreadSize > 8_000_000) return 2;
-			if (stackSize > 5_000_000 || spreadSize > 5_000_000) return 3;
-			if (spreadSize > 2_500_000) return 4;
-
-			return rd.preloadCount;
-		}
-
 		// Actually load media in the selected index, isPreload is true if the population action is
 		// triggered by a preload, so it doesn't trigger further preloads
 
@@ -6938,18 +7170,36 @@
 							// Fetch the image
 							const blobUrl = await fetchMedia(element.lazySrc, false);
 							if (isSectionHidden(readerContainer)) return;
+							const displayUrl = await getReaderDisplayUrl(element, blobUrl);
+							applyAutoSpreadSizing(rd.spreadsArray[spreadIndex]);
 							// These lines reduce stuttering
 							//TODO Verify if this creates some errors when going back from reader and pages are still loading
 							//const img = new Image();
 							//img.src = blobUrl;
 							//await img.decode();
 
-							element.uiPage.spreadIndex = spreadIndex;
-							element.uiPage.isPreload = isPreload;
-							element.uiPage.src = blobUrl;
+							element.uiPage.src = displayUrl;
 							//element.uiPage.blobUrl = blobUrl;
 							element.hasSrc = true;
 							//rd.uiPages[element].src = rd.pagesDataArray[element].url;
+							// Handle successful load
+							element.uiPage.addEventListener('load', () => {
+								element.uiPage.classList.add('loaded');
+								element.uiPage.classList.remove('hidden');
+								element.uiPage.classList.remove('loading');
+								if (isSectionHidden(readerContainer)) {
+									printStack('LX ');
+									return;
+								}
+								const index = rd.picLoadStack.indexOf(element);
+								printStack('L ' + index);
+								if (index !== -1) {
+									rd.picLoadStack.splice(index, 1); // Remove from stack
+								};
+								if (!isPreload) {
+									preloadPages(spreadIndex, rd.preloadCount)
+								}
+							});
 						} catch (error) {
 							console.error(`Failed to load image for element ${element}:`, error);
 							// Handle error (optional: remove from stack or show fallback)
@@ -6968,7 +7218,7 @@
 						//XXX REMOVED Force preload when landing on a cached image
 
 						if (!isPreload) {
-							preloadPages(spreadIndex, getSpreadPreloadCount(spreadIndex))
+							preloadPages(spreadIndex, rd.preloadCount)
 						}
 					}
 				}
@@ -7074,12 +7324,7 @@
 		//TODO con newpage calcoalto dalla funzione esterna e a ogni bar update, ripulire se serve questa cosa
 		function jumpString() {
 
-			const stringOut = `${mb.basePath}#bookread
-			?library_id=${rd.libraryId}
-			&series_id=${rd.seriesId}
-			&book_id=${rd.bookId}
-			&dir=${rd.direction}
-			&pg=${rd.currentPage}`;
+			const stringOut = buildCurrentReaderHash(rd.direction, rd.currentPage);
 
 			if (!rd.incognito) {
 				callAPI(null, `/api/v1/books/${rd.bookId}/read-progress`, 'PATCH', JSON.stringify({ page: rd.currentPage }), false)
@@ -7319,8 +7564,8 @@
 
 			// Margins are defined as percentage of total width, so to have the correct size we divide
 			// by mb.readerMaxRatio, then multiply by the drop aspect ratio (0.1) and apply the dropL and dropR proportion
-			rd.dropShadowL.style.marginRight = (0.1 * clipForeEdge.dropL * 100 * 1 / mb.readerMaxRatio) + '%';
-			rd.dropShadowR.style.marginLeft = (0.1 * clipForeEdge.dropR * 100 * 1 / mb.readerMaxRatio) + '%';
+			rd.dropShadowL.style.marginRight = (0.1 * clipForeEdge.dropL * 100 * 1 / rd.currentViewerRatio) + '%';
+			rd.dropShadowR.style.marginLeft = (0.1 * clipForeEdge.dropR * 100 * 1 / rd.currentViewerRatio) + '%';
 			rd.dropShadowR.style.opacity = 1;
 			rd.dropShadowL.style.opacity = 1;
 
@@ -7536,11 +7781,11 @@
 
 			rd.oldSpreadIndex = localOldSpreadIndex;
 			rd.currentSpreadIndex = localNewSpreadIndex;
-			trimReaderMediaCache(localNewSpreadIndex);
 
 			if (isSectionHidden(readerContainer)) return;
 
 			populateSpread(localNewSpreadIndex);
+			updateReaderShellForSpread(localNewSpreadIndex);
 			/*
 			console.log(rd.spreadsArray[localNewSpreadIndex].pageObjL);
 			console.log(rd.spreadsArray[localNewSpreadIndex].pageObjR);
