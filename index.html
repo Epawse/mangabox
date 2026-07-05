@@ -5646,9 +5646,14 @@
 			dropShadowL: null,
 			dropShadowR: null,
 
-			turnTimeout: null,
-			pageTurning: null,
-			wheelTurnTimeout: null,
+				turnTimeout: null,
+				pageTurning: null,
+				wheelTurnTimeout: null,
+				queuedReaderPageAction: null,
+				wheelGestureTimeout: null,
+				wheelGestureAction: null,
+				wheelGestureTravel: 0,
+				wheelGesturePageTurned: false,
 
 			turnTime: 500,				// Duration of turning page animation
 			scrollSpeed: 500,			// Duration of spread page scrolling
@@ -7291,12 +7296,175 @@
 			jumpToSpread(!rd.rtl ? spreadsTotal() - 1 : 0);
 		}
 
+		function normalizeReaderTurnOptions(turnOptions = null) {
+			return {
+				focusMode: turnOptions?.focusMode ?? 'smooth-delay',
+				pageTurnDuration: turnOptions?.pageTurnDuration ?? null,
+			};
+		}
+
+		function getAdjacentSpreadIndex(action) {
+			const directionStep = action === 'next' ? 1 : -1;
+			const targetSpreadIndex = rd.currentSpreadIndex + directionStep;
+
+			if (targetSpreadIndex < 0 || targetSpreadIndex >= spreadsTotal()) {
+				return null;
+			}
+
+			return targetSpreadIndex;
+		}
+
+		function flushQueuedReaderPageAction() {
+			if (rd.pageTurning || rd.wheelTurnTimeout) return;
+			if (!rd.queuedReaderPageAction) return;
+
+			const queuedAction = rd.queuedReaderPageAction;
+			rd.queuedReaderPageAction = null;
+			turnReaderPage(queuedAction.action, false, queuedAction.turnOptions);
+		}
+
+		function turnReaderPage(action, queueIfBusy = false, turnOptions = null) {
+			const targetSpreadIndex = getAdjacentSpreadIndex(action);
+			if (targetSpreadIndex == null) {
+				rd.queuedReaderPageAction = null;
+				return false;
+			}
+
+			if (rd.pageTurning) {
+				if (queueIfBusy) {
+					rd.queuedReaderPageAction = { action, turnOptions: normalizeReaderTurnOptions(turnOptions) };
+				}
+				return false;
+			}
+
+			rd.queuedReaderPageAction = null;
+			jumpToSpread(targetSpreadIndex, null, false, false, normalizeReaderTurnOptions(turnOptions));
+			return true;
+		}
+
 		function handlePrevPage() {
-			rd.rtl ? handleRightArrow() : handleLeftArrow();
+			turnReaderPage('prev');
 		}
 
 		function handleNextPage() {
-			rd.rtl ? handleLeftArrow() : handleRightArrow();
+			turnReaderPage('next');
+		}
+
+		function getReaderScrollAction(deltaX, deltaY) {
+			const absX = Math.abs(deltaX);
+			const absY = Math.abs(deltaY);
+
+			if (absY >= absX) {
+				return deltaY > 0 ? 'next' : 'prev';
+			}
+
+			return rd.rtl
+				? (deltaX < 0 ? 'next' : 'prev')
+				: (deltaX > 0 ? 'next' : 'prev');
+		}
+
+		function resetReaderWheelGesture() {
+			clearTimeout(rd.wheelGestureTimeout);
+			rd.wheelGestureTimeout = null;
+			rd.wheelGestureAction = null;
+			rd.wheelGestureTravel = 0;
+			rd.wheelGesturePageTurned = false;
+		}
+
+		function scheduleReaderWheelGestureReset() {
+			clearTimeout(rd.wheelGestureTimeout);
+			rd.wheelGestureTimeout = setTimeout(() => {
+				resetReaderWheelGesture();
+			}, 140);
+		}
+
+		function getNativeWheelState() {
+			if (!isElectron || !window.electronAPI?.getNativeWheelState) return null;
+
+			try {
+				return window.electronAPI.getNativeWheelState();
+			} catch (error) {
+				return null;
+			}
+		}
+
+		function isLikelyTrackpadWheelFallback(event) {
+			if (event.deltaMode !== 0) return false;
+
+			const absX = Math.abs(event.deltaX);
+			const absY = Math.abs(event.deltaY);
+			const hasFractionalDelta = !Number.isInteger(event.deltaX) || !Number.isInteger(event.deltaY);
+
+			if (absX > 0) return true;
+			if (hasFractionalDelta) return true;
+
+			// macOS mice can also report pixel deltas, but they usually come through
+			// as larger integer vertical steps. Keep those on the "mouse wheel" path.
+			return absY > 0 && absY < 24;
+		}
+
+		function isPreciseReaderWheel(event) {
+			const nativeWheelState = getNativeWheelState();
+			const nativeWheelAge = nativeWheelState && typeof nativeWheelState.lastAt === 'number'
+				? (Date.now() - nativeWheelState.lastAt)
+				: Number.POSITIVE_INFINITY;
+			const hasNativeWheelInfo = nativeWheelAge < 160;
+			const hasActiveNativeGesture = !!nativeWheelState?.gestureActive && nativeWheelAge < 400;
+
+			if (hasActiveNativeGesture) return true;
+
+			if (hasNativeWheelInfo && typeof nativeWheelState.hasPreciseScrollingDeltas === 'boolean') {
+				return nativeWheelState.hasPreciseScrollingDeltas;
+			}
+
+			return isLikelyTrackpadWheelFallback(event);
+		}
+
+		function getDiscreteReaderWheelAction(event) {
+			const nativeWheelState = getNativeWheelState();
+			const nativeWheelAge = nativeWheelState && typeof nativeWheelState.lastAt === 'number'
+				? (Date.now() - nativeWheelState.lastAt)
+				: Number.POSITIVE_INFINITY;
+
+			if (nativeWheelAge < 160) {
+				const tickX = nativeWheelState.wheelTicksX ?? 0;
+				const tickY = nativeWheelState.wheelTicksY ?? 0;
+				if ((tickX !== 0) || (tickY !== 0)) {
+					return getReaderScrollAction(tickX, tickY);
+				}
+
+				const deltaX = nativeWheelState.deltaX ?? 0;
+				const deltaY = nativeWheelState.deltaY ?? 0;
+				if ((deltaX !== 0) || (deltaY !== 0)) {
+					return getReaderScrollAction(deltaX, deltaY);
+				}
+			}
+
+			return getReaderScrollAction(event.deltaX, event.deltaY);
+		}
+
+		function handleSmoothReaderScroll(event) {
+			const primaryAxisTravel = Math.max(Math.abs(event.deltaX), Math.abs(event.deltaY));
+			if (primaryAxisTravel < 1) return;
+
+			const action = getReaderScrollAction(event.deltaX, event.deltaY);
+			if (rd.wheelGestureAction !== action) {
+				rd.wheelGestureAction = action;
+				rd.wheelGestureTravel = 0;
+				rd.wheelGesturePageTurned = false;
+			}
+
+			rd.wheelGestureTravel += primaryAxisTravel;
+			scheduleReaderWheelGestureReset();
+
+			if (rd.wheelGesturePageTurned || rd.wheelGestureTravel < 45) return;
+
+			rd.wheelGesturePageTurned = true;
+			if (action === 'next') {
+				handleNextPage();
+			} else {
+				handlePrevPage();
+			}
 		}
 
 		function handleSmallThumbs() {
@@ -7498,7 +7666,7 @@
 			if (oldindex != index) spreadHide(oldindex);
 		}
 
-		function pageTurn(index, oldindex, turnDirection, force = false) {
+		function pageTurn(index, oldindex, turnDirection, force = false, turnTimeOverride = null) {
 
 			if (rd.webtoon) return;
 
@@ -7518,7 +7686,7 @@
 			const easeOut = 'cubic-bezier(0.29, 0.5, 0.58, 1)'
 
 			// Animation preparation
-			const turnTime = force ? 0 : rd.turnTime;
+			const turnTime = force ? 0 : (turnTimeOverride ?? rd.turnTime);
 			const animData = { duration: turnTime, easing: easeFull, fill: 'forwards' };
 			const animInstant = { duration: 0, easing: 'linear', fill: 'forwards' };
 
@@ -7555,7 +7723,7 @@
 				{ filter: 'brightness(90%) sepia(10%)' }
 			];
 
-			if (oldindex != index) rd.spreadsArray[oldindex].uiItem.animate(fade, { duration: rd.turnTime, easing: 'ease-in' });
+			if (oldindex != index) rd.spreadsArray[oldindex].uiItem.animate(fade, { duration: turnTime, easing: 'ease-in' });
 
 			const startCover = ((rd.spreadsArray[oldindex].spreadKind == 'cover-page') || (rd.spreadsArray[oldindex].spreadKind == 'back-cover'));
 			const stopCover = ((rd.spreadsArray[index].spreadKind == 'cover-page') || (rd.spreadsArray[index].spreadKind == 'back-cover'));
@@ -7590,7 +7758,7 @@
 					rightPage.animate(appearR2L_slideinL2R, animData).finished.then(() => hideOldSpread(index, oldindex));
 					leftPage.animate(appearL2R, animData);
 					//TODO Why here uses rd.turntime instead of turntime? in this way it doesn't work when force = true? 
-					leftPage.animate(unFade, { duration: rd.turnTime, easing: 'ease-in' });
+					leftPage.animate(unFade, { duration: turnTime, easing: 'ease-in' });
 
 					newSpreadShadowR.animate(...animShadowFWD('left', turnTime, easeFull));
 					newSpreadShadowL.animate(...animShadowBWD('right', turnTime, easeFull));
@@ -7598,7 +7766,7 @@
 				} else {
 					rightPage.animate(appearR2L, animData).finished.then(() => hideOldSpread(index, oldindex));
 					leftPage.animate(appearL2R_sildeinR2L, animData);
-					rightPage.animate(unFade, { duration: rd.turnTime, easing: 'ease-in' });
+					rightPage.animate(unFade, { duration: turnTime, easing: 'ease-in' });
 
 					newSpreadShadowL.animate(...animShadowFWD('right', turnTime, easeFull));
 					newSpreadShadowR.animate(...animShadowBWD('left', turnTime, easeFull));
@@ -7727,6 +7895,7 @@
 			clearTimeout(rd.turnTimeout);
 			rd.turnTimeout = setTimeout(() => {
 				rd.pageTurning = null;
+				flushQueuedReaderPageAction();
 			}, turnTime);
 		}
 
@@ -7749,7 +7918,7 @@
 			return rd.rtl ? 'focus-right-page' : 'focus-left-page';
 		}
 
-		async function jumpToSpread(targetSpreadIndex, targetSpreadFocus = null, skipHistory = false, smoothWebtoon = false) {
+		async function jumpToSpread(targetSpreadIndex, targetSpreadFocus = null, skipHistory = false, smoothWebtoon = false, turnOptions = null) {
 
 			if (rd.isDraggingProgressBar) {
 				updateProgressBar(targetSpreadIndex);
@@ -7783,6 +7952,8 @@
 				targetSpreadFocus = getSpreadFocus(localNewSpreadIndex);
 			}
 
+			const normalizedTurnOptions = normalizeReaderTurnOptions(turnOptions);
+
 			purgeLoading();
 
 			rd.oldSpreadIndex = localOldSpreadIndex;
@@ -7803,12 +7974,18 @@
 			// It always call spreadSetFocusSmoothDelay, because when in horiontal mode the target is 
 			// center and there's no scrolling happening in that case, page turn is treated separately 
 			// This adds a slight delay when jumping cover to cover
-			spreadSetFocusSmoothDelay(targetSpreadFocus);
+			if (normalizedTurnOptions.focusMode === 'instant') {
+				spreadSetFocus(targetSpreadFocus);
+			} else if (normalizedTurnOptions.focusMode === 'smooth') {
+				spreadSetFocusSmooth(targetSpreadFocus);
+			} else {
+				spreadSetFocusSmoothDelay(targetSpreadFocus);
+			}
 
 			spreadShow(localNewSpreadIndex);
 
 			const turnDirectionCalc = (localNewSpreadIndex > localOldSpreadIndex) === rd.rtl ? 'turn-right' : 'turn-left';
-			pageTurn(localNewSpreadIndex, localOldSpreadIndex, turnDirectionCalc, skipHistory)
+			pageTurn(localNewSpreadIndex, localOldSpreadIndex, turnDirectionCalc, skipHistory, normalizedTurnOptions.pageTurnDuration)
 
 			rd.webtoon ? centerThumbWebtoon() : centerThumb();
 
@@ -7998,22 +8175,38 @@
 			if (event.ctrlKey || event.metaKey) return;
 			if (!isSectionHidden(controlPanel) && controlPanel.contains(event.target)) return;
 
+			if (rd.isDraggingProgressBar) return;
+
+			const preciseWheel = isPreciseReaderWheel(event);
 			const dominantDelta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
-			if (Math.abs(dominantDelta) < 8) return;
+			if (preciseWheel && Math.abs(dominantDelta) < 1) return;
 
 			event.preventDefault();
 
-			if (rd.wheelTurnTimeout || rd.isDraggingProgressBar) return;
+			if (preciseWheel) {
+				handleSmoothReaderScroll(event);
+				return;
+			}
 
-			if (dominantDelta > 0) {
-				handleNextPage();
-			} else {
-				handlePrevPage();
+			const action = getDiscreteReaderWheelAction(event);
+			const mouseWheelTurnOptions = {
+				focusMode: 'instant',
+				pageTurnDuration: 160,
+			};
+
+			if (rd.wheelTurnTimeout) {
+				rd.queuedReaderPageAction = { action, turnOptions: mouseWheelTurnOptions };
+				return;
+			}
+
+			if (!turnReaderPage(action, true, mouseWheelTurnOptions)) {
+				return;
 			}
 
 			rd.wheelTurnTimeout = setTimeout(() => {
 				rd.wheelTurnTimeout = null;
-			}, 220);
+				flushQueuedReaderPageAction();
+			}, 120);
 		}, { passive: false });
 
 		//TODO: RIMUOVERE ASYNC DA QUI

@@ -5,11 +5,26 @@ const fs = require('fs/promises');
 const os = require('os');
 
 let mainWindow;
+const isMac = process.platform === 'darwin';
+const nativeWheelState = {
+	platform: process.platform,
+	gestureActive: false,
+	hasPreciseScrollingDeltas: null,
+	deltaX: 0,
+	deltaY: 0,
+	wheelTicksX: 0,
+	wheelTicksY: 0,
+	lastAt: 0,
+};
+
+function updateNativeWheelState(partialState) {
+	Object.assign(nativeWheelState, partialState);
+	return { ...nativeWheelState };
+}
 
 app.commandLine.appendSwitch('enable-features', 'OverlayScrollbar');
 
-app.on('ready', async () => {
-
+function createMainWindow() {
 	mainWindow = new BrowserWindow({
 		width: 1200,
 		height: 760,
@@ -31,21 +46,36 @@ app.on('ready', async () => {
 
 	mainWindow.loadFile('index.html'); // Replace 'index.html' with your main HTML file name
 	mainWindow.webContents.setVisualZoomLevelLimits(1, 5);
-
-	ipcMain.on('window-minimize', () => {
-		mainWindow.minimize();
-	});
-
-	ipcMain.on('window-maximize', () => {
-		if (mainWindow.isMaximized()) {
-			mainWindow.unmaximize();
-		} else {
-			mainWindow.maximize();
+	mainWindow.webContents.on('input-event', (_event, inputEvent) => {
+		if (inputEvent.type === 'gestureScrollBegin') {
+			updateNativeWheelState({
+				gestureActive: true,
+				lastAt: Date.now(),
+			});
+			return;
 		}
-	});
 
-	ipcMain.on('window-close', () => {
-		mainWindow.close();
+		if ((inputEvent.type === 'gestureScrollEnd') || (inputEvent.type === 'gestureFlingCancel')) {
+			updateNativeWheelState({
+				gestureActive: false,
+				lastAt: Date.now(),
+			});
+			return;
+		}
+
+		if (inputEvent.type !== 'mouseWheel') return;
+
+		updateNativeWheelState({
+			gestureActive: nativeWheelState.gestureActive,
+			hasPreciseScrollingDeltas: typeof inputEvent.hasPreciseScrollingDeltas === 'boolean'
+				? inputEvent.hasPreciseScrollingDeltas
+				: null,
+			deltaX: inputEvent.deltaX ?? 0,
+			deltaY: inputEvent.deltaY ?? 0,
+			wheelTicksX: inputEvent.wheelTicksX ?? 0,
+			wheelTicksY: inputEvent.wheelTicksY ?? 0,
+			lastAt: Date.now(),
+		});
 	});
 
 	mainWindow.on('enter-full-screen', () => {
@@ -65,8 +95,8 @@ app.on('ready', async () => {
 		mainWindow.webContents.send('window-unmaximized');
 	});
 
-	ipcMain.handle('get-app-version', () => {
-		return app.getVersion(); // This uses the version from package.json
+	mainWindow.on('closed', () => {
+		mainWindow = null;
 	});
 
 
@@ -80,12 +110,50 @@ app.on('ready', async () => {
 		 // Disable pinch-to-zoom for other pages
 		 mainWindow.webContents.setVisualZoomLevelLimits(1, 1);
 	  }
-	});
+		});
 	*/
+}
+
+app.on('ready', async () => {
+	createMainWindow();
+});
+
+app.on('activate', () => {
+	if (BrowserWindow.getAllWindows().length === 0) {
+		createMainWindow();
+	}
 });
 
 app.on('window-all-closed', () => {
-	app.quit();
+	if (!isMac) {
+		app.quit();
+	}
+});
+
+ipcMain.on('window-minimize', () => {
+	mainWindow?.minimize();
+});
+
+ipcMain.on('window-maximize', () => {
+	if (!mainWindow) return;
+
+	if (mainWindow.isMaximized()) {
+		mainWindow.unmaximize();
+	} else {
+		mainWindow.maximize();
+	}
+});
+
+ipcMain.on('window-close', () => {
+	mainWindow?.close();
+});
+
+ipcMain.handle('get-app-version', () => {
+	return app.getVersion(); // This uses the version from package.json
+});
+
+ipcMain.on('get-native-wheel-state', (event) => {
+	event.returnValue = { ...nativeWheelState };
 });
 
 // OFFLINE BOOK FUNCTIONS

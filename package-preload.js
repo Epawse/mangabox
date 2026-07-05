@@ -1,6 +1,16 @@
 // preload.js
 const { contextBridge, ipcRenderer } = require('electron');
 const keytar = require('keytar');
+const nativeWheelState = {
+	platform: null,
+	gestureActive: false,
+	hasPreciseScrollingDeltas: null,
+	deltaX: 0,
+	deltaY: 0,
+	wheelTicksX: 0,
+	wheelTicksY: 0,
+	lastAt: 0,
+};
 
 contextBridge.exposeInMainWorld('electronAPI', {
 	// Window functions
@@ -25,6 +35,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
 	// File access
 	readFile: (filePath) => ipcRenderer.invoke('read-file', filePath),
+
+	getNativeWheelState: () => {
+		const latestState = ipcRenderer.sendSync('get-native-wheel-state');
+		if (latestState && typeof latestState === 'object') {
+			Object.assign(nativeWheelState, latestState);
+		}
+		return { ...nativeWheelState };
+	},
 
 });
 

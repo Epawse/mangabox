@@ -46,7 +46,7 @@
 		"mac": {
 			"target": "dir",
 			"artifactName": "MangaBox-${version}-macOS-${arch}",
-			"icon": "build/icons/mangabox.icns",
+			"icon": "assets/icon-macos26/AppIcon.icns",
 			"category": "public.app-category.utilities"
 		},
 		"dmg": {
